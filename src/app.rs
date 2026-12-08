@@ -13,7 +13,7 @@ use gilrs::{Button as PadButton, EventType, Gilrs};
 
 use crate::artwork::Artwork;
 use crate::library::Library;
-use crate::player::{Playback, Player, QueueMode, TrackId};
+use crate::player::{Playback, Player, QueueMode, QueuedTrack, TrackId};
 
 mod now_playing;
 use now_playing::NowPlaying;
@@ -29,14 +29,16 @@ const MAX_COLUMNS: usize = 5;
 const MIN_ALBUM_WIDTH: f32 = 194.0;
 const PANEL_MARGIN: i8 = 16;
 const PLAYER_MARGIN: i8 = 12;
+const UP_NEXT_ROW_HEIGHT: f32 = 18.0;
 
 pub(crate) struct Deckzoid {
     wordmark: egui::TextureHandle,
     library: Load,
     screens: Vec<Screen>,
     scroll_to_focus: bool,
-    cover_focus: Option<usize>,
-    scroll_to_cover: bool,
+    sidebar_focus: Option<SidebarItem>,
+    sidebar_items: Vec<(SidebarItem, Rect)>,
+    scroll_to_sidebar_focus: bool,
     artwork: Artwork,
     now_playing: NowPlaying,
     gamepads: Option<Gilrs>,
@@ -62,15 +64,25 @@ enum Input {
     Next,
     Queue,
     Browse,
-    PlayScope,
+    PlayArtist,
     Shuffle,
-    CoverFocus,
+    SidebarFocus,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarItem {
+    Previous,
+    PlayPause,
+    Next,
+    PlayArtist,
+    ShuffleArtist,
+    Cover(usize),
 }
 
 #[derive(Clone, Copy)]
 enum Screen {
-    Albums {
-        artist: Option<usize>,
+    ArtistAlbums {
+        artist: usize,
         focus: usize,
     },
     Artists {
@@ -78,7 +90,7 @@ enum Screen {
     },
     Tracks {
         album: usize,
-        artist: Option<usize>,
+        artist: usize,
         focus: usize,
     },
     Queue {
@@ -90,40 +102,26 @@ enum Screen {
 impl Screen {
     fn next_view(self) -> (Self, &'static str) {
         match self {
-            Self::Albums { .. } => (Self::Artists { focus: 0 }, "Artists"),
             Self::Artists { .. } => (Self::NowPlaying, "Now Playing"),
-            Self::NowPlaying => (
-                Self::Albums {
-                    artist: None,
-                    focus: 0,
-                },
-                "Albums",
-            ),
-            Self::Tracks { .. } | Self::Queue { .. } => unreachable!("only root screens cycle"),
+            Self::NowPlaying => (Self::Artists { focus: 0 }, "Artists"),
+            Self::ArtistAlbums { .. } | Self::Tracks { .. } | Self::Queue { .. } => {
+                unreachable!("only root screens cycle")
+            }
         }
     }
 
-    fn playback_scope(self) -> Option<PlaybackScope> {
+    fn artist(self) -> Option<usize> {
         match self {
-            Self::Albums {
-                artist: Some(artist),
-                ..
-            }
-            | Self::Tracks {
-                artist: Some(artist),
-                ..
-            }
-            | Self::Artists { focus: artist } => Some(PlaybackScope::Artist(artist)),
-            Self::Albums { focus: album, .. } | Self::Tracks { album, .. } => {
-                Some(PlaybackScope::Album(album))
-            }
+            Self::ArtistAlbums { artist, .. }
+            | Self::Tracks { artist, .. }
+            | Self::Artists { focus: artist } => Some(artist),
             Self::Queue { .. } | Self::NowPlaying => None,
         }
     }
 
     fn focus_mut(&mut self) -> Option<&mut usize> {
         match self {
-            Self::Albums { focus, .. }
+            Self::ArtistAlbums { focus, .. }
             | Self::Artists { focus }
             | Self::Tracks { focus, .. }
             | Self::Queue { focus } => Some(focus),
@@ -132,14 +130,8 @@ impl Screen {
     }
 }
 
-#[derive(Clone, Copy)]
-enum PlaybackScope {
-    Album(usize),
-    Artist(usize),
-}
-
 impl Deckzoid {
-    pub(crate) fn new(context: &egui::Context, root: PathBuf) -> Self {
+    pub(crate) fn new(context: &egui::Context, root: PathBuf, player: Player) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BACKGROUND;
         visuals.override_text_color = Some(Color32::from_rgb(242, 241, 238));
@@ -197,17 +189,15 @@ impl Deckzoid {
         Self {
             wordmark,
             library: Load::Scanning(receive),
-            screens: vec![Screen::Albums {
-                artist: None,
-                focus: 0,
-            }],
+            screens: vec![Screen::Artists { focus: 0 }],
             scroll_to_focus: false,
-            cover_focus: None,
-            scroll_to_cover: false,
+            sidebar_focus: None,
+            sidebar_items: Vec::new(),
+            scroll_to_sidebar_focus: false,
             artwork: Artwork::new(context.clone()),
-            now_playing: NowPlaying::default(),
+            now_playing: NowPlaying::new(),
             gamepads: Gilrs::new().ok(),
-            player: Player::new(),
+            player,
         }
     }
 
@@ -230,7 +220,7 @@ impl Deckzoid {
     }
 
     fn back(&mut self) {
-        if self.cover_focus.take().is_some() {
+        if self.sidebar_focus.take().is_some() {
             return;
         }
         if self.screens.len() > 1 {
@@ -253,7 +243,7 @@ impl Deckzoid {
             Input::Next => self.player.step(1),
             Input::Back => self.back(),
             Input::Queue => {
-                self.cover_focus = None;
+                self.sidebar_focus = None;
                 if matches!(screen, Screen::Queue { .. }) {
                     self.back();
                 } else {
@@ -263,33 +253,26 @@ impl Deckzoid {
                 }
             }
             Input::Browse => {
-                self.cover_focus = None;
+                self.sidebar_focus = None;
                 let (root, _) = self.screens[0].next_view();
                 self.screens = vec![root];
                 self.scroll_to_focus = true;
             }
-            Input::PlayScope | Input::Shuffle => {
-                let scope = screen
-                    .playback_scope()
-                    .or_else(|| self.artist_in_view().map(PlaybackScope::Artist));
-                if let Some(scope) = scope {
-                    self.play(scope, None, matches!(input, Input::Shuffle));
+            Input::PlayArtist | Input::Shuffle => {
+                if let Some(artist) = self.artist_in_view() {
+                    self.play_artist(artist, None, matches!(input, Input::Shuffle));
                 }
             }
-            Input::CoverFocus => self.toggle_cover_focus(playback),
-            action if self.cover_focus.is_some() => self.input_covers(action, columns),
+            Input::SidebarFocus => self.toggle_sidebar_focus(),
+            action if self.sidebar_focus.is_some() => self.input_sidebar(action, playback),
             action => {
                 let Load::Ready(library) = &self.library else {
                     return;
                 };
                 let (count, columns) = match screen {
-                    Screen::Albums { artist, .. } => (
-                        match artist {
-                            Some(artist) => library.artists[artist].albums.len(),
-                            None => library.albums.len(),
-                        },
-                        columns,
-                    ),
+                    Screen::ArtistAlbums { artist, .. } => {
+                        (library.artists[artist].albums.len(), columns)
+                    }
                     Screen::Artists { .. } => (library.artists.len(), 1),
                     Screen::Tracks { album, .. } => (library.albums[album].tracks.len(), 1),
                     Screen::Queue { .. } => (playback.queue.len(), 1),
@@ -316,25 +299,22 @@ impl Deckzoid {
         let Load::Ready(library) = &self.library else {
             return;
         };
-        self.cover_focus = None;
+        self.sidebar_focus = None;
         let Some(focus) = self.screens.last_mut().and_then(Screen::focus_mut) else {
             return;
         };
         *focus = index;
         match self.screen() {
-            Screen::Albums { artist, .. } => {
-                let album = artist.map_or(index, |artist| library.artists[artist].albums[index]);
+            Screen::ArtistAlbums { artist, .. } => {
+                let album = library.artists[artist].albums[index];
                 self.push(Screen::Tracks {
                     album,
                     artist,
                     focus: 0,
                 });
-                if artist.is_none() {
-                    self.play(PlaybackScope::Album(album), None, false);
-                }
             }
-            Screen::Artists { .. } => self.push(Screen::Albums {
-                artist: Some(index),
+            Screen::Artists { .. } => self.push(Screen::ArtistAlbums {
+                artist: index,
                 focus: 0,
             }),
             Screen::Tracks { .. } => self.play_focused_track(),
@@ -344,12 +324,14 @@ impl Deckzoid {
     }
 
     fn play_focused_track(&self) {
-        let screen = self.screen();
-        if let Screen::Tracks { album, focus, .. } = screen
-            && let Some(scope) = screen.playback_scope()
+        if let Screen::Tracks {
+            album,
+            artist,
+            focus,
+        } = self.screen()
         {
-            self.play(
-                scope,
+            self.play_artist(
+                artist,
                 Some(TrackId {
                     album,
                     track: focus,
@@ -359,34 +341,20 @@ impl Deckzoid {
         }
     }
 
-    fn play(&self, scope: PlaybackScope, start: Option<TrackId>, shuffled: bool) {
+    fn play_artist(&self, artist: usize, start: Option<TrackId>, shuffled: bool) {
         let Load::Ready(library) = &self.library else {
             return;
         };
-        let (albums, mode) = match &scope {
-            PlaybackScope::Album(album) => (
-                std::slice::from_ref(album),
-                if shuffled {
-                    QueueMode::ShuffledAlbum
-                } else {
-                    QueueMode::Album
-                },
-            ),
-            PlaybackScope::Artist(artist) => {
-                let Some(artist) = library.artists.get(*artist) else {
-                    return;
-                };
-                (
-                    artist.albums.as_slice(),
-                    if shuffled {
-                        QueueMode::ShuffledArtist
-                    } else {
-                        QueueMode::Artist
-                    },
-                )
-            }
+        let Some(artist) = library.artists.get(artist) else {
+            return;
         };
-        let tracks: Vec<_> = albums
+        let mode = if shuffled {
+            QueueMode::ShuffledArtist
+        } else {
+            QueueMode::Artist
+        };
+        let tracks: Vec<_> = artist
+            .albums
             .iter()
             .filter_map(|&album| library.albums.get(album).map(|details| (album, details)))
             .flat_map(|(album, details)| {
@@ -394,11 +362,16 @@ impl Deckzoid {
                     .tracks
                     .iter()
                     .enumerate()
-                    .map(move |(track, item)| (TrackId { album, track }, item.path.clone()))
+                    .map(move |(track, item)| QueuedTrack {
+                        id: TrackId { album, track },
+                        path: item.path.clone(),
+                        title: item.title.as_str().into(),
+                        artist: item.artist.as_str().into(),
+                    })
             })
             .collect();
         let start = if let Some(start) = start {
-            let Some(index) = tracks.iter().position(|(id, _)| *id == start) else {
+            let Some(index) = tracks.iter().position(|track| track.id == start) else {
                 return;
             };
             index
@@ -412,83 +385,76 @@ impl Deckzoid {
         self.screens
             .iter()
             .rev()
-            .find_map(|screen| match screen.playback_scope()? {
-                PlaybackScope::Artist(artist) => Some(artist),
-                PlaybackScope::Album(_) => None,
-            })
+            .find_map(|screen| screen.artist())
     }
 
-    fn toggle_cover_focus(&mut self, playback: &Playback) {
-        if self.cover_focus.take().is_some() {
-            return;
+    fn first_sidebar_item(&self) -> Option<SidebarItem> {
+        self.sidebar_items
+            .iter()
+            .find(|(item, _)| *item == SidebarItem::PlayPause)
+            .or_else(|| self.sidebar_items.first())
+            .map(|(item, _)| *item)
+    }
+
+    fn toggle_sidebar_focus(&mut self) {
+        if self.sidebar_focus.take().is_none() {
+            self.sidebar_focus = self.first_sidebar_item();
+            self.scroll_to_sidebar_focus = self.sidebar_focus.is_some();
         }
-        let Load::Ready(library) = &self.library else {
-            return;
-        };
-        let Some(artist) = self
-            .artist_in_view()
-            .and_then(|index| library.artists.get(index))
-        else {
-            return;
-        };
-        let active_album = playback.playing.as_ref().map(|playing| playing.id.album);
-        self.cover_focus = Some(
-            artist
-                .albums
-                .iter()
-                .position(|album| Some(*album) == active_album)
-                .unwrap_or(0),
-        );
-        self.scroll_to_cover = true;
     }
 
-    fn input_covers(&mut self, input: Input, columns: usize) {
-        let Load::Ready(library) = &self.library else {
+    fn input_sidebar(&mut self, input: Input, playback: &Playback) {
+        let Some(focus) = self.sidebar_focus else {
             return;
         };
-        let Some(artist) = self.artist_in_view() else {
-            return;
-        };
-        let Some(focus) = self.cover_focus else {
-            return;
-        };
-        let albums = &library.artists[artist].albums;
         if matches!(input, Input::Open) {
-            self.play(
-                PlaybackScope::Artist(artist),
-                Some(TrackId {
-                    album: albums[focus],
-                    track: 0,
-                }),
-                false,
-            );
-        } else if let Some(next) = move_focus(input, focus, columns, albums.len()) {
-            self.cover_focus = Some(next);
-            self.scroll_to_cover = true;
+            self.activate_sidebar(focus, playback);
+        } else if let Some(next) = sidebar_neighbor(&self.sidebar_items, focus, input) {
+            self.sidebar_focus = Some(next);
+            self.scroll_to_sidebar_focus = true;
         }
     }
 
-    fn render_album_actions(&self, ui: &mut egui::Ui, album: usize) {
-        let scope = PlaybackScope::Album(album);
-        if ui
-            .add(music_button(
-                MusicIcon::Play,
-                pixel("[R2] Play album"),
-                None,
-            ))
-            .clicked()
-        {
-            self.play(scope, None, false);
+    fn activate_sidebar(&mut self, item: SidebarItem, playback: &Playback) {
+        match item {
+            SidebarItem::Previous => self.player.step(-1),
+            SidebarItem::PlayPause => self.input(Input::Pause, 1, playback),
+            SidebarItem::Next => self.player.step(1),
+            SidebarItem::PlayArtist | SidebarItem::ShuffleArtist => {
+                if let Some(artist) = self.artist_in_view() {
+                    self.play_artist(
+                        artist,
+                        None,
+                        item == SidebarItem::ShuffleArtist,
+                    );
+                }
+            }
+            SidebarItem::Cover(index) => {
+                if let Load::Ready(library) = &self.library
+                    && let Some(artist) = self.artist_in_view()
+                    && let Some(&album) = library.artists[artist].albums.get(index)
+                {
+                    self.play_artist(
+                        artist,
+                        Some(TrackId { album, track: 0 }),
+                        false,
+                    );
+                }
+            }
         }
-        if ui
-            .add(music_button(
-                MusicIcon::Shuffle,
-                pixel("[Menu] Shuffle album"),
-                None,
-            ))
-            .clicked()
-        {
-            self.play(scope, None, true);
+    }
+
+    fn register_sidebar_button(&mut self, ui: &egui::Ui, item: SidebarItem, response: &Response) {
+        if response.enabled() {
+            self.sidebar_items.push((item, response.rect));
+            if self.sidebar_focus == Some(item) {
+                ui.painter().rect_stroke(
+                    response.rect, 2, Stroke::new(1.5_f32, ACCENT), StrokeKind::Inside,
+                );
+                if self.scroll_to_sidebar_focus {
+                    response.scroll_to_me(None);
+                }
+            }
         }
     }
 
@@ -496,7 +462,6 @@ impl Deckzoid {
         &mut self,
         context: &egui::Context,
         columns: usize,
-        cover_columns: usize,
         playback: &Playback,
     ) {
         if let Load::Scanning(receiver) = &self.library {
@@ -532,8 +497,8 @@ impl Deckzoid {
                         PadButton::North => Some(Input::Queue),
                         PadButton::Select => Some(Input::Browse),
                         PadButton::Start => Some(Input::Shuffle),
-                        PadButton::RightTrigger2 => Some(Input::PlayScope),
-                        PadButton::LeftTrigger2 => Some(Input::CoverFocus),
+                        PadButton::RightTrigger2 => Some(Input::PlayArtist),
+                        PadButton::LeftTrigger2 => Some(Input::SidebarFocus),
                         PadButton::LeftTrigger => Some(Input::Previous),
                         PadButton::RightTrigger => Some(Input::Next),
                         _ => None,
@@ -557,8 +522,8 @@ impl Deckzoid {
                     (Key::Y, Input::Queue),
                     (Key::Tab, Input::Browse),
                     (Key::S, Input::Shuffle),
-                    (Key::P, Input::PlayScope),
-                    (Key::C, Input::CoverFocus),
+                    (Key::P, Input::PlayArtist),
+                    (Key::C, Input::SidebarFocus),
                     (Key::Q, Input::Previous),
                     (Key::E, Input::Next),
                 ] {
@@ -578,11 +543,6 @@ impl Deckzoid {
             });
         }
         for action in actions {
-            let columns = if self.cover_focus.is_some() {
-                cover_columns
-            } else {
-                columns
-            };
             self.input(action, columns, playback);
         }
         context.request_repaint_after(Duration::from_millis(if focused { 33 } else { 350 }));
@@ -605,57 +565,29 @@ impl Deckzoid {
         let screen = self.screen();
         let scroll = self.scroll_to_focus;
         let selected = match screen {
-            Screen::Albums { artist, focus } => {
-                let filtered = artist.map(|index| &library.artists[index]);
-                if let Some(artist) = filtered {
-                    ui.add(Label::new(sans(&artist.name).heading()).truncate());
-                } else {
-                    ui.heading(sans("Albums"));
-                }
-                ui.horizontal_wrapped(|ui| {
-                    let stats = if let Some(artist) = filtered {
-                        format!(
-                            "{}  /  {}",
-                            count_label(artist.albums.len(), "ALBUM", "ALBUMS"),
-                            count_label(artist.track_count, "TRACK", "TRACKS")
-                        )
-                    } else {
-                        format!(
-                            "{} ALBUMS  /  {} TRACKS",
-                            library.albums.len(),
-                            library.track_count()
-                        )
-                    };
-                    ui.label(mono(stats).color(INFO));
-                    if artist.is_none() {
-                        self.render_album_actions(ui, focus);
-                    }
-                });
-                if artist.is_none() && library.unreadable_entries > 0 {
-                    ui.label(format!(
-                        "{} entries could not be read.",
-                        library.unreadable_entries
-                    ));
-                }
-                let count = filtered.map_or(library.albums.len(), |artist| artist.albums.len());
+            Screen::ArtistAlbums { artist, focus } => {
+                let details = &library.artists[artist];
+                ui.add(Label::new(sans(&details.name).heading()).truncate());
+                let stats = format!(
+                    "{}  /  {}",
+                    count_label(details.albums.len(), "ALBUM", "ALBUMS"),
+                    count_label(details.track_count, "TRACK", "TRACKS")
+                );
+                ui.label(mono(stats).color(INFO));
                 let choice = |index: usize| {
-                    let album =
-                        &library.albums[filtered.map_or(index, |artist| artist.albums[index])];
+                    let album_index = details.albums[index];
+                    let album = &library.albums[album_index];
                     Choice {
                         title: album.title.clone(),
-                        byline: if artist.is_none() {
-                            album.artist.clone()
-                        } else {
-                            String::new()
-                        },
                         detail: count_label(album.tracks.len(), "track", "tracks"),
+                        cover: self.artwork.texture(album_index, album).cloned(),
                         ..Choice::default()
                     }
                 };
                 render_choices(
                     ui,
-                    ("albums", artist),
-                    count,
+                    ("artist-albums", artist),
+                    details.albums.len(),
                     ChoiceLayout::Albums(columns),
                     focus,
                     scroll,
@@ -665,6 +597,12 @@ impl Deckzoid {
             Screen::Artists { focus } => {
                 ui.heading(sans("Artists"));
                 ui.label(mono(count_label(library.artists.len(), "ARTIST", "ARTISTS")).color(INFO));
+                if library.unreadable_entries > 0 {
+                    ui.label(format!(
+                        "{} entries could not be read.",
+                        library.unreadable_entries
+                    ));
+                }
                 render_choices(
                     ui,
                     "artists",
@@ -687,19 +625,10 @@ impl Deckzoid {
                     },
                 )
             }
-            Screen::Tracks {
-                album,
-                artist,
-                focus,
-            } => {
+            Screen::Tracks { album, focus, .. } => {
                 let details = &library.albums[album];
                 ui.heading(sans(&details.title));
-                ui.horizontal_wrapped(|ui| {
-                    if artist.is_none() {
-                        self.render_album_actions(ui, album);
-                    }
-                    ui.add(Label::new(sans(&details.artist).color(INFO)).truncate());
-                });
+                ui.add(Label::new(sans(&details.artist).color(INFO)).truncate());
                 render_choices(
                     ui,
                     ("tracks", album),
@@ -716,7 +645,7 @@ impl Deckzoid {
                 let playing = playback.playing.as_ref();
                 let cover = playing.and_then(|track| {
                     let album = track.id.album;
-                    self.artwork.texture(album, &library.albums[album])
+                    self.artwork.cover(album, &library.albums[album])
                 });
                 self.now_playing.render(ui, library, playing, cover);
                 None
@@ -725,8 +654,6 @@ impl Deckzoid {
                 ui.heading(sans("Queue"));
                 if let Some(mode) = playback.mode {
                     let label = match mode {
-                        QueueMode::Album => "ALBUM ORDER",
-                        QueueMode::ShuffledAlbum => "SHUFFLED ALBUM",
                         QueueMode::Artist => "ARTIST ORDER",
                         QueueMode::ShuffledArtist => "SHUFFLED ARTIST",
                     };
@@ -771,21 +698,92 @@ impl Deckzoid {
 
     fn render_player(&mut self, ui: &mut egui::Ui, playback: &Playback, cover_columns: usize) {
         let artist = self.artist_in_view();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(mono("NOW PLAYING").size(12.0).color(ACCENT));
-            let artist_mode = playback.mode.map_or(artist.is_some(), |mode| {
-                matches!(mode, QueueMode::Artist | QueueMode::ShuffledArtist)
+        let spacing = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        Frame::new()
+            .inner_margin(egui::Margin::symmetric(PLAYER_MARGIN, 4))
+            .show(ui, |ui| {
+                let hint = if self.sidebar_focus.is_some() {
+                    "[L2] Library"
+                } else {
+                    "[L2] Focus sidebar"
+                };
+                ui.label(pixel(hint).size(10.0).color(INFO.gamma_multiply(0.82)));
             });
-            let mode = if artist_mode {
-                "ARTIST MODE"
-            } else {
-                "ALBUM MODE"
-            };
-            ui.label(mono(mode).size(10.0).color(INFO));
-        });
-        ui.separator();
-        ui.add_space(4.0);
+        self.render_volume(ui, playback.volume);
+        sidebar_divider(ui);
+        Frame::new()
+            .inner_margin(egui::Margin::symmetric(PLAYER_MARGIN, 8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(mono("NOW PLAYING").size(10.0).color(ACCENT.gamma_multiply(0.82)));
+                    if playback.mode.is_some() || artist.is_some() {
+                        ui.label(mono("ARTIST MODE").size(10.0).color(INFO));
+                    }
+                });
+            });
+        sidebar_divider(ui);
+        Frame::new()
+            .inner_margin(PLAYER_MARGIN)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = spacing;
+                self.render_player_body(ui, playback);
+            });
+        if let Some(artist) = artist {
+            sidebar_divider(ui);
+            Frame::new().inner_margin(PLAYER_MARGIN).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = spacing;
+                self.render_covers(ui, artist, playback, cover_columns);
+            });
+        }
+        ui.spacing_mut().item_spacing.y = spacing;
+    }
 
+    fn render_volume(&self, ui: &mut egui::Ui, mut volume: u8) {
+        let width = ui.available_width();
+        let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click_and_drag());
+        if (response.clicked() || response.dragged() || response.is_pointer_button_down_on())
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            let fraction = ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            let new_volume = (fraction * 100.0).round() as u8;
+            if new_volume != volume {
+                self.player.set_volume(new_volume);
+                volume = new_volume;
+            }
+        }
+        response.widget_info(|| {
+            let mut info = WidgetInfo::labeled(WidgetType::Slider, true, "Volume");
+            info.value = Some(f64::from(volume));
+            info
+        });
+        response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0, SURFACE.lerp_to_gamma(BORDER, 0.45));
+        let fill = Rect::from_min_size(
+            rect.min,
+            vec2(rect.width() * f32::from(volume) / 100.0, rect.height()),
+        );
+        painter.rect_filled(fill, 0, SURFACE.lerp_to_gamma(ACCENT, 0.23));
+        let padding = f32::from(PLAYER_MARGIN);
+        painter.text(
+            rect.left_center() + vec2(padding, 0.0),
+            egui::Align2::LEFT_CENTER,
+            "VOLUME",
+            pixel_font(12.0),
+            Color32::WHITE,
+        );
+        painter.text(
+            rect.right_center() - vec2(padding, 0.0),
+            egui::Align2::RIGHT_CENTER,
+            format!("{volume}%"),
+            pixel_font(11.0),
+            INFO,
+        );
+    }
+
+    fn render_player_body(&mut self, ui: &mut egui::Ui, playback: &Playback) {
         let playing = playback.playing.as_ref();
         if let Some(item) = playing
             && let Load::Ready(library) = &self.library
@@ -808,7 +806,7 @@ impl Deckzoid {
             } else {
                 ui.label(mono(time(elapsed)).color(INFO));
             }
-            self.render_up_next(ui, playback);
+            self.render_up_next(ui, playback, false);
         } else {
             ui.label("Nothing playing");
         }
@@ -817,14 +815,11 @@ impl Deckzoid {
         }
 
         ui.add_space(4.0);
-        self.render_transport(ui, playback);
+        self.render_transport(ui, playback, false);
 
-        if let Some(artist) = artist {
-            self.render_covers(ui, artist, playback, cover_columns);
-        }
     }
 
-    fn render_up_next(&self, ui: &mut egui::Ui, playback: &Playback) {
+    fn render_up_next(&self, ui: &mut egui::Ui, playback: &Playback, single_line: bool) {
         let Some(next) = playback.next_track() else {
             return;
         };
@@ -836,55 +831,67 @@ impl Deckzoid {
         if bounds.width() < 84.0 {
             return;
         }
-        ui.horizontal_top(|ui| {
+        let render = |ui: &mut egui::Ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(bounds));
             ui.label(pixel("UP NEXT").size(11.0).color(ACCENT.gamma_multiply(0.72)));
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let title = pixel(track.title.as_str()).size(11.0).color(INFO);
-                let artist = pixel(track.artist.as_str())
-                    .size(10.0)
-                    .color(INFO.gamma_multiply(0.76));
-                ui.add(Label::new(title).truncate()).on_hover_text(&track.title);
+            let title = pixel(track.title.as_str()).size(11.0).color(INFO);
+            let artist_color = INFO.gamma_multiply(0.76);
+            if single_line {
+                let title_width = ui.available_width() * 0.62;
+                ui.scope(|ui| {
+                    ui.set_max_width(title_width);
+                    ui.add(Label::new(title).truncate()).on_hover_text(&track.title);
+                });
+                let artist = pixel(format!("· {}", track.artist))
+                    .size(11.0)
+                    .color(artist_color);
                 ui.add(Label::new(artist).truncate()).on_hover_text(&track.artist);
-            });
-        });
+            } else {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let artist = pixel(track.artist.as_str()).size(10.0).color(artist_color);
+                    ui.add(Label::new(title).truncate()).on_hover_text(&track.title);
+                    ui.add(Label::new(artist).truncate()).on_hover_text(&track.artist);
+                });
+            }
+        };
+        if single_line {
+            ui.allocate_ui_with_layout(
+                vec2(bounds.width(), UP_NEXT_ROW_HEIGHT),
+                Layout::left_to_right(Align::Center),
+                render,
+            );
+        } else {
+            ui.horizontal_top(render);
+        }
     }
 
-    fn render_transport(&mut self, ui: &mut egui::Ui, playback: &Playback) {
+    fn render_transport(&mut self, ui: &mut egui::Ui, playback: &Playback, in_seek_bar: bool) {
         let playing = playback.playing.as_ref();
         ui.horizontal_wrapped(|ui| {
+            if in_seek_bar {
+                ui.spacing_mut().item_spacing.x = 14.0;
+            }
             let previous = playing.is_some_and(|track| track.slot > 0);
             let next = playback.next_track().is_some();
             let (icon, action) = match playing {
-                Some(track) if track.paused => (MusicIcon::Play, "X Resume"),
-                Some(_) => (MusicIcon::Pause, "X Pause"),
-                None => (MusicIcon::Play, "X Play"),
+                Some(track) if track.paused => (MusicIcon::Play, "Resume"),
+                Some(_) => (MusicIcon::Pause, "Pause"),
+                None => (MusicIcon::Play, "Play"),
             };
             let play = playing.is_some() || matches!(self.screen(), Screen::Tracks { .. });
-            if ui
-                .add_enabled(
-                    previous,
-                    music_button(MusicIcon::Previous, pixel("L1 Prev").size(13.0), None),
-                )
-                .clicked()
-            {
-                self.player.step(-1);
-            }
-            if ui
-                .add_enabled(play, music_button(icon, pixel(action).size(13.0), None))
-                .clicked()
-            {
-                self.input(Input::Pause, 1, playback);
-            }
-            if ui
-                .add_enabled(
-                    next,
-                    music_button(MusicIcon::Next, pixel("R1 Next").size(13.0), None),
-                )
-                .clicked()
-            {
-                self.player.step(1);
+            for (item, enabled, icon, hint, action) in [
+                (SidebarItem::Previous, previous, MusicIcon::Previous, "L1", "Prev"),
+                (SidebarItem::PlayPause, play, icon, "X", action),
+                (SidebarItem::Next, next, MusicIcon::Next, "R1", "Next"),
+            ] {
+                let response = ui.add_enabled(enabled, transport_button(icon, hint, action, in_seek_bar));
+                if !in_seek_bar {
+                    self.register_sidebar_button(ui, item, &response);
+                }
+                if response.clicked() {
+                    self.activate_sidebar(item, playback);
+                }
             }
         });
     }
@@ -895,30 +902,50 @@ impl Deckzoid {
         let total = playing
             .and_then(|track| track.duration)
             .filter(|duration| !duration.is_zero());
-        let progress = total.map_or(0.0, |total| elapsed.div_duration_f32(total));
-        ui.spacing_mut().item_spacing.y = 0.0;
-        ui.scope(|ui| {
-            ui.visuals_mut().extreme_bg_color = BORDER;
-            ui.add(progress_bar(progress));
+        let progress = total.map_or(0.0, |total| {
+            elapsed.div_duration_f32(total).clamp(0.0, 1.0)
         });
-
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut bar = Frame::new()
+            .fill(BORDER)
+            .inner_margin(egui::Margin::symmetric(PANEL_MARGIN, 4))
+            .begin(ui);
+        bar.content_ui.set_min_width(bar.content_ui.available_width());
+        // Reserve the fill shape before drawing controls, then size it to the finished bar.
+        let fill = bar.content_ui.painter().add(egui::Shape::Noop);
+        bar.content_ui.horizontal(|ui| {
+            ui.visuals_mut().button_frame = false;
+            self.render_transport(ui, playback, true);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if playing.is_some() {
+                    let timestamp = total.map_or_else(
+                        || time(elapsed),
+                        |total| format!("{} / {}", time(elapsed), time(total)),
+                    );
+                    ui.label(mono(timestamp).size(12.0).color(Color32::WHITE));
+                }
+            });
+        });
+        let response = bar.end(ui);
+        let rect = response.rect;
+        if progress > 0.0 {
+            let width = rect.width() * progress;
+            let filled = Rect::from_min_size(rect.min, vec2(width, rect.height()));
+            ui.painter().set(
+                fill,
+                egui::Shape::rect_filled(filled, 0, BORDER.lerp_to_gamma(ACCENT, 0.25)),
+            );
+        }
+        response.widget_info(|| {
+            let mut info = WidgetInfo::new(WidgetType::ProgressIndicator);
+            info.value = Some(f64::from(progress) * 100.0);
+            info
+        });
         Frame::new()
-            .inner_margin(egui::Margin::symmetric(PANEL_MARGIN, 6))
+            .inner_margin(egui::Margin::symmetric(PANEL_MARGIN, 4))
             .show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    ui.set_min_height(28.0);
-                    self.render_transport(ui, playback);
-                    if playing.is_some() {
-                        ui.add_space(8.0);
-                        let timestamp = total.map_or_else(
-                            || time(elapsed),
-                            |total| format!("{} / {}", time(elapsed), time(total)),
-                        );
-                        ui.label(mono(timestamp).size(12.0).color(INFO));
-                        ui.add_space(8.0);
-                        self.render_up_next(ui, playback);
-                    }
-                });
+                ui.set_min_height(UP_NEXT_ROW_HEIGHT);
+                self.render_up_next(ui, playback, true);
             });
     }
 
@@ -935,8 +962,6 @@ impl Deckzoid {
         let Some(details) = library.artists.get(artist) else {
             return;
         };
-        ui.add_space(8.0);
-        ui.separator();
         ui.add(Label::new(sans(&details.name).strong()).truncate());
         ui.horizontal_wrapped(|ui| {
             let play = music_button(
@@ -944,35 +969,29 @@ impl Deckzoid {
                 pixel("R2 Play artist").size(13.0),
                 Some(Stroke::new(1.0_f32, ACCENT)),
             );
-            if ui.add(play).clicked() {
-                self.play(PlaybackScope::Artist(artist), None, false);
+            let response = ui.add(play);
+            self.register_sidebar_button(ui, SidebarItem::PlayArtist, &response);
+            if response.clicked() {
+                self.activate_sidebar(SidebarItem::PlayArtist, playback);
             }
-            if ui
+            let response = ui
                 .add(music_button(
                     MusicIcon::Shuffle,
                     pixel("Menu Shuffle").size(13.0),
                     None,
                 ))
-                .on_hover_text("Shuffle artist")
-                .clicked()
-            {
-                self.play(PlaybackScope::Artist(artist), None, true);
+                .on_hover_text("Shuffle artist");
+            self.register_sidebar_button(ui, SidebarItem::ShuffleArtist, &response);
+            if response.clicked() {
+                self.activate_sidebar(SidebarItem::ShuffleArtist, playback);
             }
         });
         ui.add_space(4.0);
-        let cover_focus = self.cover_focus;
-        let mut toggle_focus = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Album covers").strong());
-            let hint = if cover_focus.is_some() {
-                "Library"
-            } else {
-                "Focus covers"
-            };
-            toggle_focus = ui
-                .add(hinted_button("L2", hint).min_size(vec2(0.0, 20.0)))
-                .clicked();
-        });
+        ui.label(RichText::new("Album covers").strong());
+        let Load::Ready(library) = &self.library else {
+            return;
+        };
+        let details = &library.artists[artist];
         let playing_album = playback.playing.as_ref().map(|track| track.id.album);
         let mut selected_album = None;
         let spacing = vec2(8.0, 7.0);
@@ -996,7 +1015,8 @@ impl Deckzoid {
                         } else {
                             None
                         };
-                        let focused = Some(index) == cover_focus;
+                        let item = SidebarItem::Cover(index);
+                        let focused = self.sidebar_focus == Some(item);
                         let response = cover_cell(
                             ui,
                             &entry.title,
@@ -1005,27 +1025,20 @@ impl Deckzoid {
                             Some(album) == playing_album,
                             focused,
                         );
-                        if focused && self.scroll_to_cover {
+                        self.sidebar_items.push((item, response.rect));
+                        if focused && self.scroll_to_sidebar_focus {
                             response.scroll_to_me(None);
                         }
                         if response.clicked() {
-                            selected_album = Some((index, album));
+                            selected_album = Some(item);
                         }
                     }
                 });
             }
         });
-        self.scroll_to_cover = false;
-        if toggle_focus {
-            self.toggle_cover_focus(playback);
-        }
-        if let Some((index, album)) = selected_album {
-            self.cover_focus = Some(index);
-            self.play(
-                PlaybackScope::Artist(artist),
-                Some(TrackId { album, track: 0 }),
-                false,
-            );
+        if let Some(item) = selected_album {
+            self.sidebar_focus = Some(item);
+            self.activate_sidebar(item, playback);
         }
     }
 }
@@ -1038,21 +1051,23 @@ impl eframe::App for Deckzoid {
         let columns = Self::columns(viewport_width - player_width - panel_margins);
         let cover_columns = if player_width >= 360.0 { 3 } else { 2 };
         let playback = self.player.snapshot();
-        self.poll(context, columns, cover_columns, &playback);
+        self.poll(context, columns, &playback);
         self.artwork.poll(context);
 
         egui::TopBottomPanel::top("header")
             .frame(
                 Frame::new()
                     .fill(SURFACE)
-                    .inner_margin(egui::Margin::symmetric(PANEL_MARGIN, 8)),
+                    .inner_margin(egui::Margin::symmetric(PANEL_MARGIN, 4)),
             )
             .show(context, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().button_padding.x = 3.0;
                 ui.horizontal(|ui| {
                     let size = self.wordmark.size_vec2();
                     ui.add(
                         egui::Image::from_texture(&self.wordmark)
-                            .fit_to_exact_size(size * (110.0 / size.x))
+                            .fit_to_exact_size(size * (92.0 / size.x))
                             .tint(Color32::WHITE.gamma_multiply(0.78))
                             .alt_text("Deckzoid"),
                     );
@@ -1069,7 +1084,7 @@ impl eframe::App for Deckzoid {
                         if ui.add(hinted_button("View", view)).clicked() {
                             self.input(Input::Browse, columns, &playback);
                         }
-                        if (self.screens.len() > 1 || self.cover_focus.is_some())
+                        if (self.screens.len() > 1 || self.sidebar_focus.is_some())
                             && ui.add(hinted_button("B", "Back")).clicked()
                         {
                             self.back();
@@ -1079,18 +1094,27 @@ impl eframe::App for Deckzoid {
             });
 
         let now_playing = matches!(self.screen(), Screen::NowPlaying);
+        self.sidebar_items.clear();
         if !now_playing {
             self.now_playing.reset();
             SidePanel::right("player")
                 .resizable(false)
                 .exact_width(player_width)
-                .frame(Frame::new().fill(SURFACE).inner_margin(PLAYER_MARGIN))
+                .frame(Frame::new().fill(SURFACE))
                 .show(context, |ui| {
                     ScrollArea::vertical()
                         .id_salt(("player-content", self.artist_in_view()))
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .auto_shrink([false, false])
                         .show(ui, |ui| self.render_player(ui, &playback, cover_columns));
                 });
+        }
+        self.scroll_to_sidebar_focus = false;
+        if self.sidebar_focus.is_some_and(|focus| {
+            !self.sidebar_items.iter().any(|(item, _)| *item == focus)
+        }) {
+            self.sidebar_focus = self.first_sidebar_item();
+            self.scroll_to_sidebar_focus = self.sidebar_focus.is_some();
         }
 
         let footer_margin = if now_playing {
@@ -1110,28 +1134,22 @@ impl eframe::App for Deckzoid {
                     self.render_now_playing_controls(ui, &playback);
                     return;
                 }
-                let action = if self.cover_focus.is_some() {
-                    "Play this album"
+                let action = if self.sidebar_focus.is_some() {
+                    "Select"
                 } else {
                     match self.screen() {
                         Screen::Tracks { .. } | Screen::Queue { .. } => "Play track",
                         Screen::Artists { .. } => "Open artist",
-                        Screen::Albums { artist: Some(_), .. } => "Open album",
-                        Screen::Albums { artist: None, .. } => "Play album",
+                        Screen::ArtistAlbums { .. } => "Open album",
                         Screen::NowPlaying => unreachable!("Now Playing has transport controls"),
                     }
                 };
-                let target = if self.cover_focus.is_some() {
-                    "Covers"
+                let target = if self.sidebar_focus.is_some() {
+                    "Sidebar"
                 } else {
                     "Browse"
                 };
-                let back = if self.cover_focus.is_some() {
-                    "    [L2] Library"
-                } else {
-                    ""
-                };
-                ui.label(pixel(format!("[D-pad] {target}    [A] {action}{back}")).color(INFO));
+                ui.label(pixel(format!("[D-pad] {target}    [A] {action}")).color(INFO));
             });
 
         egui::CentralPanel::default()
@@ -1151,6 +1169,7 @@ struct Choice {
     title_font: Option<FontId>,
     byline: String,
     detail: String,
+    cover: Option<egui::TextureHandle>,
 }
 
 impl Choice {
@@ -1169,11 +1188,11 @@ fn render_choices(
     layout: ChoiceLayout,
     focus: usize,
     scroll: bool,
-    choice: impl Fn(usize) -> Choice,
+    mut choice: impl FnMut(usize) -> Choice,
 ) -> Option<usize> {
-    let (columns, height, title_rows) = match layout {
-        ChoiceLayout::Albums(columns) => (columns, 64.0, 2),
-        ChoiceLayout::Rows => (1, 28.0, 1),
+    let (columns, height, show_cover) = match layout {
+        ChoiceLayout::Albums(columns) => (columns, 64.0, true),
+        ChoiceLayout::Rows => (1, 28.0, false),
     };
     let spacing = vec2(8.0, 5.0);
     let mut selected = None;
@@ -1205,7 +1224,7 @@ fn render_choices(
                                 choice(index),
                                 index == focus,
                                 vec2(width, height),
-                                title_rows,
+                                show_cover,
                             )
                             .clicked()
                             {
@@ -1224,7 +1243,7 @@ fn cell(
     choice: Choice,
     active: bool,
     size: Vec2,
-    title_rows: usize,
+    show_cover: bool,
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| {
@@ -1258,9 +1277,26 @@ fn cell(
         title_font,
         byline,
         mut detail,
+        cover,
     } = choice;
-    let mut width = (rect.width() - 16.0).max(1.0);
-    if title_rows == 1 && !detail.is_empty() {
+    let mut text_left = rect.left() + 8.0;
+    if show_cover {
+        let cover_rect = Rect::from_min_size(
+            egui::pos2(text_left, rect.center().y - 24.0),
+            Vec2::splat(48.0),
+        );
+        painter.rect_filled(cover_rect, 0, BACKGROUND);
+        paint_album_cover(&painter, cover_rect.shrink(1.0), cover.as_ref());
+        painter.rect_stroke(
+            cover_rect,
+            0,
+            Stroke::new(1.0_f32, BORDER),
+            StrokeKind::Inside,
+        );
+        text_left = cover_rect.right() + 8.0;
+    }
+    let mut width = (rect.right() - text_left - 8.0).max(1.0);
+    if !show_cover && !detail.is_empty() {
         let galley =
             painter.layout_no_wrap(std::mem::take(&mut detail), FontId::monospace(11.0), INFO);
         let right = rect.right_center() - vec2(galley.size().x + 8.0, galley.size().y / 2.0);
@@ -1275,28 +1311,42 @@ fn cell(
     let mut byline_job = LayoutJob::default();
     if !byline.is_empty() {
         let artist = byline.replace(['\r', '\n'], " ");
-        if title_rows == 1 {
-            title_job.append(&format!("  ·  {artist}"), 0.0, TextFormat::simple(sans_font(13.0), color));
-        } else {
+        if show_cover {
             byline_job = LayoutJob::simple_singleline(artist, sans_font(11.0), INFO);
+        } else {
+            title_job.append(
+                &format!("  ·  {artist}"),
+                0.0,
+                TextFormat::simple(sans_font(13.0), color),
+            );
         }
     }
     let detail_job =
         LayoutJob::simple_singleline(detail.replace(['\r', '\n'], " "), FontId::monospace(11.0), INFO);
-    let mut position = rect.left_top() + vec2(8.0, 6.0);
-    let mut elided = false;
-    for (mut job, color, rows) in [
-        (title_job, color, title_rows),
+    let lines = [
+        (title_job, color, if show_cover { 2 } else { 1 }),
         (byline_job, INFO, 1),
         (detail_job, INFO, 1),
-    ] {
-        if job.text.is_empty() {
-            continue;
-        }
+    ]
+    .map(|(mut job, color, rows)| {
         job.wrap.max_width = width;
         job.wrap.max_rows = rows;
         job.wrap.break_anywhere = rows == 1;
-        let galley = painter.layout_job(job);
+        (!job.text.is_empty()).then(|| (painter.layout_job(job), color))
+    });
+    let top = if show_cover {
+        let height: f32 = lines
+            .iter()
+            .flatten()
+            .map(|(line, _)| line.size().y + 1.0)
+            .sum();
+        rect.center().y - (height - 1.0) / 2.0
+    } else {
+        rect.top() + 6.0
+    };
+    let mut position = egui::pos2(text_left, top);
+    let mut elided = false;
+    for (galley, color) in lines.into_iter().flatten() {
         elided |= galley.elided;
         let line_height = galley.size().y;
         painter.galley(position, galley, color);
@@ -1319,9 +1369,22 @@ fn hinted_button(hint: &str, action: &str) -> Button<'static> {
 }
 
 fn pixel(text: impl Into<String>) -> RichText {
-    RichText::new(text)
-        .family(egui::FontFamily::Name(PIXEL_FONT.into()))
-        .size(14.0)
+    RichText::new(text).font(pixel_font(14.0))
+}
+
+fn pixel_font(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name(PIXEL_FONT.into()))
+}
+
+fn paint_bold_pixel(
+    painter: &egui::Painter,
+    position: egui::Pos2,
+    galley: std::sync::Arc<egui::Galley>,
+    color: Color32,
+) {
+    // Geist Pixel Square is single-weight. A slightly offset second pass thickens the strokes.
+    painter.galley(position, galley.clone(), color);
+    painter.galley(position + vec2(0.6, 0.0), galley, color);
 }
 
 fn sans(text: impl Into<String>) -> RichText {
@@ -1339,6 +1402,46 @@ enum MusicIcon {
     Previous,
     Next,
     Shuffle,
+}
+
+fn transport_button(
+    icon: MusicIcon,
+    hint: &'static str,
+    action: &'static str,
+    in_seek_bar: bool,
+) -> impl egui::Widget {
+    move |ui: &mut egui::Ui| {
+        let label = format!("{hint} {action}");
+        if !in_seek_bar {
+            return egui::Widget::ui(music_button(icon, pixel(label).size(13.0), None), ui);
+        }
+
+        let icon_id = egui::Id::new("transport-icon");
+        let name_id = egui::Id::new("transport-action");
+        let name = ui.painter().layout_no_wrap(
+            action.to_ascii_uppercase(),
+            pixel_font(11.0),
+            Color32::PLACEHOLDER,
+        );
+        let layout = Button::new((
+            pixel(hint).size(13.0),
+            egui::Atom::custom(icon_id, vec2(17.0, 17.0)),
+            egui::Atom::custom(name_id, name.size() + vec2(0.6, 0.0)),
+        ))
+        .min_size(vec2(0.0, 20.0))
+        .atom_ui(ui);
+        let color = ui.style().interact(&layout.response).text_color();
+        if let Some(rect) = layout.rect(icon_id) {
+            icon.paint(&ui.painter_at(rect), rect.center(), color);
+        }
+        if let Some(rect) = layout.rect(name_id) {
+            paint_bold_pixel(&ui.painter_at(rect), rect.min, name, color);
+        }
+        layout
+            .response
+            .widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &label));
+        layout.response
+    }
 }
 
 fn music_button(icon: MusicIcon, label: RichText, stroke: Option<Stroke>) -> impl egui::Widget {
@@ -1422,6 +1525,39 @@ fn progress_bar(progress: f32) -> ProgressBar {
         .desired_height(4.0)
         .corner_radius(0)
         .fill(ACCENT)
+}
+
+fn sidebar_divider(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0, BORDER);
+}
+
+fn sidebar_neighbor(
+    items: &[(SidebarItem, Rect)],
+    focus: SidebarItem,
+    input: Input,
+) -> Option<SidebarItem> {
+    let (_, origin) = items.iter().find(|(item, _)| *item == focus)?;
+    let (horizontal, sign) = match input {
+        Input::Left => (true, -1.0),
+        Input::Right => (true, 1.0),
+        Input::Up => (false, -1.0),
+        Input::Down => (false, 1.0),
+        _ => return None,
+    };
+    items
+        .iter()
+        .filter_map(|(item, rect)| {
+            let same_row = rect.top() < origin.bottom() && origin.top() < rect.bottom();
+            if horizontal != same_row {
+                return None;
+            }
+            let offset = rect.center() - origin.center();
+            let (along, across) = if horizontal { (offset.x, offset.y) } else { (offset.y, offset.x) };
+            (along * sign > 0.0).then_some((*item, along.abs(), across.abs()))
+        })
+        .min_by(|left, right| left.1.total_cmp(&right.1).then(left.2.total_cmp(&right.2)))
+        .map(|(item, _, _)| item)
 }
 
 fn move_focus(input: Input, index: usize, columns: usize, count: usize) -> Option<usize> {

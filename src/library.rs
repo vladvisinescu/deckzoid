@@ -15,6 +15,7 @@ pub(crate) struct Track {
     pub title: String,
     pub artist: String,
     pub path: PathBuf,
+    pub favorite_key: String,
     disc: Option<u32>,
     number: Option<u32>,
 }
@@ -22,6 +23,7 @@ pub(crate) struct Track {
 pub(crate) struct Album {
     pub title: String,
     pub artist: String,
+    pub favorite_key: String,
     pub tracks: Vec<Track>,
 }
 
@@ -37,13 +39,20 @@ pub(crate) struct Library {
     pub unreadable_entries: usize,
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum AlbumSource {
+    Tag(String),
+    Folder(PathBuf),
+}
+
 impl Library {
     pub(crate) fn scan(root: &Path) -> io::Result<Self> {
-        fs::read_dir(root)?;
-        let mut albums = BTreeMap::<(String, String), Album>::new();
+        let root = fs::canonicalize(root)?;
+        fs::read_dir(&root)?;
+        let mut albums = BTreeMap::<(String, AlbumSource), Album>::new();
         let mut unreadable_entries = 0;
 
-        for entry in WalkDir::new(root).into_iter().filter_entry(|entry| {
+        for entry in WalkDir::new(&root).into_iter().filter_entry(|entry| {
             entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
         }) {
             let Ok(entry) = entry else {
@@ -74,7 +83,7 @@ impl Library {
                 .or_else(|| tagged_artist.clone())
                 .unwrap_or_else(|| "Unknown artist".into());
             let artist = tagged_artist.unwrap_or_else(|| album_artist.clone());
-            let folder = path.parent().unwrap_or(root);
+            let folder = path.parent().unwrap_or(&root);
             let tagged_album = tag.and_then(|tag| trimmed(tag.album().as_deref()));
             let album_title = tagged_album.clone().unwrap_or_else(|| {
                 if folder == root {
@@ -83,22 +92,36 @@ impl Library {
                     name_of(folder.file_name(), "Loose tracks")
                 }
             });
-            let album_key = if tagged_album.is_some() {
-                album_title.to_lowercase()
+            let source = if tagged_album.is_some() {
+                AlbumSource::Tag(album_title.to_lowercase())
             } else {
-                folder.to_string_lossy().into_owned()
+                AlbumSource::Folder(folder.to_owned())
             };
 
             let album = albums
-                .entry((album_artist.to_lowercase(), album_key))
-                .or_insert_with(|| Album {
-                    title: album_title,
-                    artist: album_artist,
-                    tracks: Vec::new(),
+                .entry((album_artist.to_lowercase(), source))
+                .or_insert_with_key(|(artist, source)| {
+                    let artist = artist.as_bytes().escape_ascii();
+                    let favorite_key = match source {
+                        AlbumSource::Tag(title) => {
+                            format!("album\ttag\t{artist}\t{}", title.as_bytes().escape_ascii())
+                        }
+                        AlbumSource::Folder(folder) => format!(
+                            "album\tfolder\t{artist}\t{}",
+                            folder.as_os_str().as_encoded_bytes().escape_ascii()
+                        ),
+                    };
+                    Album {
+                        title: album_title,
+                        artist: album_artist,
+                        favorite_key,
+                        tracks: Vec::new(),
+                    }
                 });
             album.tracks.push(Track {
                 title,
                 artist,
+                favorite_key: crate::favorites::song_key(&path),
                 path,
                 disc: tag.and_then(Accessor::disk),
                 number: tag.and_then(Accessor::track),

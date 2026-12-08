@@ -10,6 +10,7 @@ use rand::seq::SliceRandom;
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 
 type AudioResult<T> = Result<T, Box<dyn Error>>;
+const DEFAULT_VOLUME: u8 = 100;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TrackId {
@@ -17,10 +18,15 @@ pub(crate) struct TrackId {
     pub track: usize,
 }
 
+pub(crate) struct QueuedTrack {
+    pub id: TrackId,
+    pub path: PathBuf,
+    pub title: Arc<str>,
+    pub artist: Arc<str>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum QueueMode {
-    Album,
-    ShuffledAlbum,
     Artist,
     ShuffledArtist,
 }
@@ -28,6 +34,8 @@ pub(crate) enum QueueMode {
 #[derive(Clone)]
 pub(crate) struct Playing {
     pub id: TrackId,
+    pub title: Arc<str>,
+    pub artist: Arc<str>,
     pub slot: usize,
     pub paused: bool,
     pub position: Duration,
@@ -40,6 +48,7 @@ pub(crate) struct Playback {
     pub queue: Arc<[TrackId]>,
     pub mode: Option<QueueMode>,
     pub error: Option<String>,
+    pub volume: u8,
 }
 
 impl Playback {
@@ -49,6 +58,7 @@ impl Playback {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Player {
     commands: Sender<Command>,
     state: Arc<Mutex<Playback>>,
@@ -59,29 +69,30 @@ enum Command {
     TogglePause,
     Step(isize),
     Jump(usize),
+    SetVolume(u8),
 }
 
 struct Queue {
     order: Arc<[TrackId]>,
-    paths: Vec<PathBuf>,
+    tracks: Vec<QueuedTrack>,
     mode: QueueMode,
 }
 
 impl Queue {
-    fn new(mut tracks: Vec<(TrackId, PathBuf)>, mode: QueueMode) -> Self {
-        if matches!(mode, QueueMode::ShuffledAlbum | QueueMode::ShuffledArtist) {
+    fn new(mut tracks: Vec<QueuedTrack>, mode: QueueMode) -> Self {
+        if matches!(mode, QueueMode::ShuffledArtist) {
             tracks.shuffle(&mut rand::rng());
         }
-        let (order, paths): (Vec<_>, Vec<_>) = tracks.into_iter().unzip();
+        let order = tracks.iter().map(|track| track.id).collect();
         Self {
-            order: order.into(),
-            paths,
+            order,
+            tracks,
             mode,
         }
     }
 
     fn path(&self, slot: usize) -> Option<&Path> {
-        self.paths.get(slot).map(PathBuf::as_path)
+        self.tracks.get(slot).map(|track| track.path.as_path())
     }
 }
 
@@ -97,18 +108,28 @@ struct Engine {
     queue: Option<Queue>,
     output: Option<OutputStream>,
     error: Option<String>,
+    volume: u8,
 }
 
 impl Player {
     pub(crate) fn new() -> Self {
         let (commands, receiver) = mpsc::channel();
-        let state = Arc::<Mutex<Playback>>::default();
+        let state = Arc::new(Mutex::new(Playback {
+            volume: DEFAULT_VOLUME,
+            ..Playback::default()
+        }));
         let shared_state = Arc::clone(&state);
-        thread::spawn(move || Engine::default().run(receiver, shared_state));
+        thread::spawn(move || {
+            Engine {
+                volume: DEFAULT_VOLUME,
+                ..Engine::default()
+            }
+            .run(receiver, shared_state);
+        });
         Self { commands, state }
     }
 
-    pub(crate) fn play(&self, tracks: Vec<(TrackId, PathBuf)>, mode: QueueMode, start: usize) {
+    pub(crate) fn play(&self, tracks: Vec<QueuedTrack>, mode: QueueMode, start: usize) {
         self.send(Command::Play(Queue::new(tracks, mode), start));
     }
 
@@ -122,6 +143,10 @@ impl Player {
 
     pub(crate) fn step(&self, delta: isize) {
         self.send(Command::Step(delta));
+    }
+
+    pub(crate) fn set_volume(&self, volume: u8) {
+        self.send(Command::SetVolume(volume.min(100)));
     }
 
     pub(crate) fn snapshot(&self) -> Playback {
@@ -169,7 +194,9 @@ impl Engine {
     }
 
     fn handle(&mut self, command: Command) -> AudioResult<()> {
-        self.error = None;
+        if !matches!(command, Command::SetVolume(_)) {
+            self.error = None;
+        }
         match command {
             Command::Play(queue, index) => {
                 if let Some(path) = queue.path(index) {
@@ -192,6 +219,12 @@ impl Engine {
             }
             Command::Jump(slot) => {
                 self.jump(slot)?;
+            }
+            Command::SetVolume(volume) => {
+                self.volume = volume;
+                if let Some(track) = &self.active {
+                    track.sink.set_volume(f32::from(volume) / 100.0);
+                }
             }
         }
         Ok(())
@@ -246,6 +279,7 @@ impl Engine {
             .as_ref()
             .expect("the audio stream was just opened");
         let sink = Sink::connect_new(output.mixer());
+        sink.set_volume(f32::from(self.volume) / 100.0);
         if let Some(track) = &self.active {
             track.sink.stop();
         }
@@ -264,6 +298,8 @@ impl Engine {
             .zip(self.queue.as_ref())
             .map(|(track, queue)| Playing {
                 id: queue.order[track.index],
+                title: Arc::clone(&queue.tracks[track.index].title),
+                artist: Arc::clone(&queue.tracks[track.index].artist),
                 slot: track.index,
                 paused: track.sink.is_paused(),
                 position: track.sink.get_pos(),
@@ -278,6 +314,7 @@ impl Engine {
                 .unwrap_or_default(),
             mode: self.queue.as_ref().map(|queue| queue.mode),
             error: self.error.clone(),
+            volume: self.volume,
         }
     }
 }

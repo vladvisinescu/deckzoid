@@ -1,5 +1,6 @@
 mod app;
 mod artwork;
+mod favorites;
 mod library;
 mod player;
 
@@ -77,10 +78,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .with_fullscreen(fullscreen),
         ..Default::default()
     };
+    let player = player::Player::new();
     eframe::run_native(
         "Deckzoid",
         options,
-        Box::new(move |context| Ok(Box::new(app::Deckzoid::new(&context.egui_ctx, root)))),
+        Box::new(move |context| Ok(Box::new(app::Deckzoid::new(&context.egui_ctx, root, player)))),
     )?;
     Ok(())
 }

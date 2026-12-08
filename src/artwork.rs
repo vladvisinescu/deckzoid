@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
-use image::{ImageReader, Limits};
+use eframe::egui::ecolor::HsvaGamma;
+use eframe::egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
+use image::{ImageReader, Limits, RgbaImage};
 use lofty::config::ParseOptions;
 use lofty::file::TaggedFileExt;
 use lofty::picture::PictureType;
@@ -25,8 +26,18 @@ const ART_FILES: &[&str] = &[
 
 pub(crate) struct Artwork {
     requests: Sender<(usize, Vec<PathBuf>)>,
-    images: Receiver<(usize, Option<ColorImage>)>,
-    textures: HashMap<usize, Option<TextureHandle>>,
+    images: Receiver<(usize, Option<DecodedCover>)>,
+    covers: HashMap<usize, Option<AlbumCover>>,
+}
+
+struct DecodedCover {
+    pixels: ColorImage,
+    colors: Option<[Color32; 2]>,
+}
+
+pub(crate) struct AlbumCover {
+    pub(crate) texture: TextureHandle,
+    pub(crate) colors: Option<[Color32; 2]>,
 }
 
 impl Artwork {
@@ -44,25 +55,30 @@ impl Artwork {
         Self {
             requests,
             images,
-            textures: HashMap::new(),
+            covers: HashMap::new(),
         }
     }
 
     pub(crate) fn poll(&mut self, context: &Context) {
-        for (index, image) in self.images.try_iter() {
-            let texture = image.map(|pixels| {
-                context.load_texture(
+        for (index, cover) in self.images.try_iter() {
+            let cover = cover.map(|cover| AlbumCover {
+                texture: context.load_texture(
                     format!("album-cover-{index}"),
-                    pixels,
+                    cover.pixels,
                     TextureOptions::LINEAR,
-                )
+                ),
+                colors: cover.colors,
             });
-            self.textures.insert(index, texture);
+            self.covers.insert(index, cover);
         }
     }
 
     pub(crate) fn texture(&mut self, index: usize, album: &Album) -> Option<&TextureHandle> {
-        self.textures
+        self.cover(index, album).map(|cover| &cover.texture)
+    }
+
+    pub(crate) fn cover(&mut self, index: usize, album: &Album) -> Option<&AlbumCover> {
+        self.covers
             .entry(index)
             .or_insert_with(|| {
                 let paths = album
@@ -77,7 +93,7 @@ impl Artwork {
     }
 }
 
-fn find_cover(paths: &[PathBuf]) -> Option<ColorImage> {
+fn find_cover(paths: &[PathBuf]) -> Option<DecodedCover> {
     let mut folders = HashSet::new();
     for folder in paths.iter().filter_map(|path| path.parent()) {
         if folders.insert(folder) {
@@ -91,11 +107,11 @@ fn find_cover(paths: &[PathBuf]) -> Option<ColorImage> {
     paths.iter().find_map(|path| embedded_cover(path))
 }
 
-fn file_cover(path: &Path) -> Option<ColorImage> {
+fn file_cover(path: &Path) -> Option<DecodedCover> {
     decode(ImageReader::open(path).ok()?)
 }
 
-fn embedded_cover(path: &Path) -> Option<ColorImage> {
+fn embedded_cover(path: &Path) -> Option<DecodedCover> {
     let tagged = Probe::open(path)
         .ok()?
         .options(ParseOptions::new().read_properties(false))
@@ -113,7 +129,7 @@ fn embedded_cover(path: &Path) -> Option<ColorImage> {
     decode(reader)
 }
 
-fn decode<R: BufRead + Seek>(mut reader: ImageReader<R>) -> Option<ColorImage> {
+fn decode<R: BufRead + Seek>(mut reader: ImageReader<R>) -> Option<DecodedCover> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
@@ -121,5 +137,57 @@ fn decode<R: BufRead + Seek>(mut reader: ImageReader<R>) -> Option<ColorImage> {
     reader.limits(limits);
     let pixels = reader.decode().ok()?.thumbnail(256, 256).into_rgba8();
     let size = [pixels.width() as usize, pixels.height() as usize];
-    Some(ColorImage::from_rgba_unmultiplied(size, pixels.as_raw()))
+    Some(DecodedCover {
+        colors: wash_colors(&pixels),
+        pixels: ColorImage::from_rgba_unmultiplied(size, pixels.as_raw()),
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct ColorBucket {
+    weight: f32,
+    rgb: [f32; 3],
+}
+
+impl ColorBucket {
+    fn color(self) -> Color32 {
+        let [red, green, blue] = self.rgb.map(|channel| (channel / self.weight).round() as u8);
+        Color32::from_rgb(red, green, blue)
+    }
+}
+
+fn wash_colors(pixels: &RgbaImage) -> Option<[Color32; 2]> {
+    const HUE_BUCKETS: usize = 12;
+    let mut buckets = [ColorBucket::default(); HUE_BUCKETS + 1];
+    for pixel in pixels.pixels().step_by(13) {
+        let [red, green, blue, alpha] = pixel.0;
+        if alpha < 32 || red.max(green).max(blue) < 24 {
+            continue;
+        }
+        let hsv = HsvaGamma::from(Color32::from_rgb(red, green, blue));
+        let index = if hsv.s < 0.12 {
+            HUE_BUCKETS
+        } else {
+            (hsv.h * HUE_BUCKETS as f32).round() as usize % HUE_BUCKETS
+        };
+        // Favor real hues over white margins and black shadows in the cover.
+        let weight = f32::from(alpha) / 255.0 * hsv.v * (0.10 + hsv.s);
+        let bucket = &mut buckets[index];
+        bucket.weight += weight;
+        for (sum, channel) in bucket.rgb.iter_mut().zip([red, green, blue]) {
+            *sum += f32::from(channel) * weight;
+        }
+    }
+    buckets.sort_unstable_by(|a, b| b.weight.total_cmp(&a.weight));
+    let [primary, secondary, ..] = buckets;
+    if primary.weight == 0.0 {
+        return None;
+    }
+    let first = primary.color();
+    let second = if secondary.weight >= primary.weight * 0.12 {
+        secondary.color()
+    } else {
+        first
+    };
+    Some([first, second])
 }
