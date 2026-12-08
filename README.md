@@ -42,6 +42,12 @@ For Gaming Mode, add the built Linux binary as a non-Steam app and give it the `
 
 To use the touch-only favorites in Gaming Mode, enable **Touchscreen Native Support** in Deckzoid's Steam controller layout. In **Edit Layout**, open **Action Sets**, select the gear next to **Default**, and add an always-on command from the **System** category.
 
+### Quick Access playback controls
+
+On Steam Deck, open **…** while Deckzoid is running. The current song and artist appear on the left. Tap **Play/Pause** or **Next** on the right.
+
+This integration uses Steam's local developer connection and requires Python 3 with `aiohttp`, which is available on SteamOS. Enable the connection by creating `~/.local/share/Steam/.cef-enable-remote-debugging` and restarting Steam. Launch Deckzoid with `--steam-controls` to enable it explicitly. It also starts automatically with `--fullscreen` on Steam Deck. The controls only appear while the player is running and the current Steam client exposes the expected Quick Access layout.
+
 To verify a music directory and decode its first track without opening a window or an audio device:
 
 ```sh

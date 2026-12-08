@@ -1,6 +1,6 @@
 [package]
 name = "deckzoid"
-version = "0.2.10"
+version = "0.2.17"
 edition = "2024"
 description = "A controller-first local music player for Steam Deck"
 
