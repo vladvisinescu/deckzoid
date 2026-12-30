@@ -2,13 +2,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
-    Button, Color32, Event, FontId, Mesh, Painter, Pos2, Rect, Sense, Stroke, StrokeKind,
-    TouchDeviceId, TouchId, TouchPhase, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
+    Color32, FontId, Mesh, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
+    WidgetType, pos2, vec2,
 };
 
 use super::{
     ACCENT, BACKGROUND, BORDER, INFO, PANEL_MARGIN, SURFACE, paint_album_cover, paint_bold_pixel,
-    pixel, pixel_font,
+    pixel_font,
 };
 use crate::artwork::AlbumCover;
 use crate::favorites::Favorites;
@@ -18,24 +18,9 @@ use crate::player::{Playing, TrackId};
 const SLIDE_DURATION: Duration = Duration::from_millis(420);
 const FAVORITE_HEIGHT: f32 = 34.0;
 const FAVORITE_GAP: f32 = 6.0;
-const TAP_SLOP: f32 = 12.0;
 
 pub(super) struct NowPlaying {
     motion: Option<TrackMotion>,
-    favorites: Favorites,
-    favorite_tap: Option<FavoriteTap>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FavoriteTarget {
-    Album(usize),
-    Song(TrackId),
-}
-
-struct FavoriteTap {
-    touch: (TouchDeviceId, TouchId),
-    target: FavoriteTarget,
-    start: Pos2,
 }
 
 struct TrackMotion {
@@ -59,16 +44,11 @@ impl TrackMotion {
 
 impl NowPlaying {
     pub(super) fn new() -> Self {
-        Self {
-            motion: None,
-            favorites: Favorites::open(),
-            favorite_tap: None,
-        }
+        Self { motion: None }
     }
 
     pub(super) fn reset(&mut self) {
         self.motion = None;
-        self.favorite_tap = None;
     }
 
     pub(super) fn render(
@@ -77,6 +57,7 @@ impl NowPlaying {
         library: &Library,
         playing: Option<&Playing>,
         cover: Option<&AlbumCover>,
+        favorites: &mut Favorites,
     ) {
         let Some(playing) = playing else {
             self.reset();
@@ -141,7 +122,12 @@ impl NowPlaying {
         let artist_top = title_top + title.size().y + 3.0;
         let content_top = (artist_top + artist.size().y + 8.0).min(space.bottom());
         paint_bold_pixel(&metadata, pos2(title_left, title_top), title, title_color);
-        paint_bold_pixel(&metadata, pos2(title_left, artist_top), artist, artist_color);
+        paint_bold_pixel(
+            &metadata,
+            pos2(title_left, artist_top),
+            artist,
+            artist_color,
+        );
 
         let split = space.left() + space.width() * (2.0 / 3.0);
         let half_gap = (space.width() * 0.01).min(10.0);
@@ -154,7 +140,7 @@ impl NowPlaying {
         let title_width = (list.width() - 58.0).max(1.0);
 
         let cover_column = Rect::from_min_max(pos2(split + half_gap, content_top), space.max);
-        let notice_height = self.favorites.notice().map_or(0.0, |_| 18.0);
+        let notice_height = favorites.notice().map_or(0.0, |_| 18.0);
         let controls_height = FAVORITE_HEIGHT + FAVORITE_GAP + notice_height;
         let cover_size = cover_column
             .width()
@@ -184,7 +170,7 @@ impl NowPlaying {
             ),
             vec2(group.width().min(240.0), FAVORITE_HEIGHT),
         );
-        self.render_favorites(ui, buttons, album, playing.id);
+        render_favorites(ui, buttons, album, current, favorites);
 
         let painter = ui.painter_at(list);
         let highlight = Rect::from_center_size(list_center, vec2(list.width(), row_height - 5.0));
@@ -238,126 +224,101 @@ impl NowPlaying {
             );
         }
     }
+}
 
-    fn render_favorites(&mut self, ui: &mut Ui, buttons: Rect, album: &Album, playing: TrackId) {
-        let button_size = vec2((buttons.width() - FAVORITE_GAP) / 2.0, buttons.height());
-        let album_target = FavoriteTarget::Album(playing.album);
-        let song_target = FavoriteTarget::Song(playing);
-        let album_rect = Rect::from_min_size(buttons.left_top(), button_size);
-        let song_rect =
-            Rect::from_min_size(buttons.right_top() - vec2(button_size.x, 0.0), button_size);
-        let keys = [
-            &album.favorite_key,
-            &album.tracks[playing.track].favorite_key,
-        ];
-        let clip = ui.clip_rect();
-        let targets = [
-            (album_target, album_rect.intersect(clip)),
-            (song_target, song_rect.intersect(clip)),
-        ];
-        // Egui also translates touch into pointer clicks, which cannot identify the input device.
-        let taps = ui.input(|input| {
-            let mut taps = Vec::new();
-            if !input.focused {
-                self.favorite_tap = None;
-                return taps;
-            }
-            for event in &input.events {
-                if let Some(target) = favorite_touch(&mut self.favorite_tap, event, targets) {
-                    taps.push(target);
-                }
-            }
-            taps
-        });
-        for target in taps {
-            let index = usize::from(target == song_target);
-            self.favorites.toggle(keys[index]);
-        }
-
-        favorite_button(ui, album_rect, "Album", self.favorites.contains(keys[0]));
-        favorite_button(ui, song_rect, "Song", self.favorites.contains(keys[1]));
-        if let Some(notice) = self.favorites.notice() {
-            let painter = ui.painter_at(clip);
-            let label = text_line(&painter, notice, pixel_font(10.0), ACCENT, buttons.width());
-            let left = buttons.center().x - label.size().x / 2.0;
-            painter.galley(pos2(left, buttons.bottom() + 3.0), label, ACCENT);
-        }
+fn render_favorites(
+    ui: &Ui,
+    buttons: Rect,
+    album: &Album,
+    track: usize,
+    favorites: &mut Favorites,
+) {
+    let button_size = vec2((buttons.width() - FAVORITE_GAP) / 2.0, buttons.height());
+    let album_rect = Rect::from_min_size(buttons.left_top(), button_size);
+    let song_rect =
+        Rect::from_min_size(buttons.right_top() - vec2(button_size.x, 0.0), button_size);
+    favorite_button(
+        ui,
+        album_rect,
+        favorites,
+        &album.favorite_key,
+        "Favourite album",
+        "Good album",
+    );
+    favorite_button(
+        ui,
+        song_rect,
+        favorites,
+        &album.tracks[track].favorite_key,
+        "Favorite song",
+        "Song favorited",
+    );
+    if let Some(notice) = favorites.notice() {
+        let painter = ui.painter();
+        let label = text_line(painter, notice, pixel_font(10.0), ACCENT, buttons.width());
+        let left = buttons.center().x - label.size().x / 2.0;
+        painter.galley(pos2(left, buttons.bottom() + 3.0), label, ACCENT);
     }
 }
 
-fn favorite_touch(
-    pending: &mut Option<FavoriteTap>,
-    event: &Event,
-    targets: [(FavoriteTarget, Rect); 2],
-) -> Option<FavoriteTarget> {
-    let Event::Touch {
-        device_id,
-        id,
-        phase,
-        pos,
-        ..
-    } = *event
-    else {
-        return None;
-    };
-    let touch = (device_id, id);
-    let hit = targets
-        .into_iter()
-        .find_map(|(target, rect)| rect.contains(pos).then_some(target));
-    if phase == TouchPhase::Start {
-        if pending.is_none() {
-            *pending = hit.map(|target| FavoriteTap {
-                touch,
-                target,
-                start: pos,
-            });
-        }
-        return None;
+fn favorite_button(
+    ui: &Ui,
+    rect: Rect,
+    favorites: &mut Favorites,
+    key: &str,
+    label: &str,
+    selected_label: &str,
+) {
+    // Key the click target to the item so a track change mid-tap can't save the new song.
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(("favorite", key)),
+        Sense::click(),
+    );
+    if response.clicked() {
+        favorites.toggle(key);
     }
-    let tap = pending.as_ref().filter(|tap| tap.touch == touch)?;
-    let inside = hit == Some(tap.target) && pos.distance(tap.start) <= TAP_SLOP;
-    let selected = (phase == TouchPhase::End && inside).then_some(tap.target);
-    if phase != TouchPhase::Move || !inside {
-        *pending = None;
-    }
-    selected
-}
 
-fn favorite_button(ui: &mut Ui, rect: Rect, name: &str, selected: bool) {
-    let label = if selected {
-        format!("{name} favorited")
+    let selected = favorites.contains(key);
+    let label = if selected { selected_label } else { label };
+    let color = if selected { BACKGROUND } else { INFO };
+    let fill = if selected { ACCENT } else { SURFACE };
+    let stroke = if response.hovered() || response.has_focus() {
+        INFO
+    } else if selected {
+        ACCENT
     } else {
-        format!("Favorite {}", name.to_ascii_lowercase())
+        BORDER
     };
-    let color = if selected { ACCENT } else { INFO };
-    let fill = if selected {
-        SURFACE.lerp_to_gamma(ACCENT, 0.12)
-    } else {
-        SURFACE
-    };
-    let stroke = if selected { ACCENT } else { BORDER };
-    let button = Button::new(pixel(&label).size(11.0).color(color))
-        .sense(Sense::hover())
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, stroke))
-        .corner_radius(3)
-        .min_size(rect.size())
-        .truncate();
-    ui.put(rect, button).widget_info(|| {
-        WidgetInfo::selected(
-            WidgetType::Checkbox,
-            true,
-            selected,
-            format!("Favorite {}", name.to_ascii_lowercase()),
-        )
+    response.widget_info(|| {
+        WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), selected, label)
     });
+    let painter = ui.painter_at(rect);
+    painter.rect(
+        rect,
+        3,
+        fill,
+        Stroke::new(1.0_f32, stroke),
+        StrokeKind::Inside,
+    );
+    let text = text_line(
+        &painter,
+        label,
+        pixel_font(11.0),
+        color,
+        (rect.width() - 8.0).max(1.0),
+    );
+    painter.galley(rect.center() - text.size() / 2.0, text, color);
 }
 
 fn paint_color_wash(painter: &Painter, rect: Rect, [primary, secondary]: [Color32; 2]) {
     let mut wash = Mesh::default();
     wash.colored_vertex(rect.left_top(), BACKGROUND.lerp_to_gamma(primary, 0.10));
     wash.colored_vertex(rect.right_top(), BACKGROUND.lerp_to_gamma(primary, 0.32));
-    wash.colored_vertex(rect.right_bottom(), BACKGROUND.lerp_to_gamma(secondary, 0.23));
+    wash.colored_vertex(
+        rect.right_bottom(),
+        BACKGROUND.lerp_to_gamma(secondary, 0.23),
+    );
     wash.colored_vertex(rect.left_bottom(), BACKGROUND);
     wash.add_triangle(0, 1, 2);
     wash.add_triangle(0, 2, 3);
@@ -384,11 +345,7 @@ fn text_line(
     color: Color32,
     width: f32,
 ) -> std::sync::Arc<eframe::egui::Galley> {
-    let mut job = LayoutJob::simple_singleline(
-        text.replace(['\r', '\n'], " "),
-        font,
-        color,
-    );
+    let mut job = LayoutJob::simple_singleline(text.replace(['\r', '\n'], " "), font, color);
     job.wrap.max_width = width;
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
@@ -398,55 +355,154 @@ fn text_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::{
+        CentralPanel, Context, Event, FontDefinitions, Modifiers, PointerButton, RawInput, Shape,
+        TouchDeviceId, TouchId, TouchPhase,
+    };
+    use std::{env, fs};
 
     #[test]
-    fn a_favorite_requires_a_tap_on_the_same_item() {
-        let album = FavoriteTarget::Album(0);
-        let song = FavoriteTarget::Song(TrackId { album: 0, track: 0 });
-        let next_song = FavoriteTarget::Song(TrackId { album: 0, track: 1 });
-        let album_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, FAVORITE_HEIGHT));
-        let song_rect = album_rect.translate(vec2(100.0 + FAVORITE_GAP, 0.0));
-        let song_pos = song_rect.center();
-        let targets = [(album, album_rect), (song, song_rect)];
-        let after_skip = [(album, album_rect), (next_song, song_rect)];
-        let touch = |phase, pos| Event::Touch {
+    fn favorite_buttons_toggle_by_click_and_touch() -> std::io::Result<()> {
+        let fixture =
+            env::temp_dir().join(format!("deckzoid-favorite-buttons-{}", std::process::id()));
+        fs::create_dir(&fixture)?;
+        fs::File::create(fixture.join("Track 1.flac"))?;
+        fs::File::create(fixture.join("Track 2.flac"))?;
+        let library = Library::scan(&fixture)?;
+        let album = &library.albums[0];
+        let mut favorites = Favorites::for_test(fixture.join("favorites"));
+        let mut now_playing = NowPlaying::new();
+        let context = Context::default();
+        let mut fonts = FontDefinitions::default();
+        fonts.font_data.insert(
+            "Geist Pixel".into(),
+            eframe::egui::FontData::from_static(include_bytes!(
+                "../../assets/fonts/GeistPixel-Square.ttf"
+            ))
+            .into(),
+        );
+        fonts
+            .families
+            .insert(pixel_font(11.0).family, vec!["Geist Pixel".into()]);
+        context.set_fonts(fonts);
+
+        let mut render = |track: usize, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 400.0))),
+                events,
+                ..Default::default()
+            };
+            let song = &album.tracks[track];
+            let playing = Playing {
+                id: TrackId { album: 0, track },
+                title: song.title.clone().into(),
+                artist: song.artist.clone().into(),
+                slot: track,
+                paused: false,
+                position: Duration::ZERO,
+                duration: None,
+            };
+            let keys = [&album.favorite_key, &song.favorite_key];
+            let mut centers = [Pos2::ZERO; 2];
+            let frame = context.run(input, |context| {
+                CentralPanel::default().show(context, |ui| {
+                    now_playing.render(ui, &library, Some(&playing), None, &mut favorites);
+                    centers = keys.map(|key| {
+                        context
+                            .read_response(ui.make_persistent_id(("favorite", key)))
+                            .unwrap()
+                            .rect
+                            .center()
+                    });
+                });
+            });
+            (frame, centers, keys.map(|key| favorites.contains(key)))
+        };
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let touch = |pos, phase| Event::Touch {
             device_id: TouchDeviceId(0),
             id: TouchId(0),
             phase,
             pos,
             force: None,
         };
-        let mut pending = None;
-        favorite_touch(&mut pending, &touch(TouchPhase::Start, song_pos), targets);
-        let mouse_release = Event::PointerButton {
-            pos: song_pos,
-            button: eframe::egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: eframe::egui::Modifiers::NONE,
-        };
-        assert!(favorite_touch(&mut pending, &mouse_release, targets).is_none());
-        assert!(
-            favorite_touch(&mut pending, &touch(TouchPhase::End, song_pos), after_skip).is_none()
-        );
 
-        favorite_touch(&mut pending, &touch(TouchPhase::Start, song_pos), targets);
-        favorite_touch(
-            &mut pending,
-            &touch(TouchPhase::Move, song_pos + vec2(20.0, 0.0)),
-            targets,
-        );
-        assert!(favorite_touch(&mut pending, &touch(TouchPhase::End, song_pos), targets).is_none());
+        let (initial, [album_pos, song_pos], saved) = render(0, vec![]);
+        assert_eq!(saved, [false, false]);
+        assert_button(&initial.shapes, album_pos, "Favourite album", SURFACE, INFO);
+        assert_button(&initial.shapes, song_pos, "Favorite song", SURFACE, INFO);
 
-        favorite_touch(&mut pending, &touch(TouchPhase::Start, song_pos), targets);
-        assert!(
-            favorite_touch(&mut pending, &touch(TouchPhase::End, song_pos), targets) == Some(song)
-        );
+        for (index, pos, label, selected_label) in [
+            (0, album_pos, "Favourite album", "Good album"),
+            (1, song_pos, "Favorite song", "Song favorited"),
+        ] {
+            // Steam may deliver a touchscreen tap as a pointer click, just like a mouse.
+            render(0, vec![Event::PointerMoved(pos), pointer(pos, true)]);
+            let (selected, _, saved) = render(0, vec![pointer(pos, false)]);
+            assert_eq!(saved, [index == 0, index == 1]);
+            assert_button(&selected.shapes, pos, selected_label, ACCENT, BACKGROUND);
 
-        let album_pos = album_rect.center();
-        favorite_touch(&mut pending, &touch(TouchPhase::Start, album_pos), targets);
+            // The native backend emits both touch and pointer events for a single tap.
+            render(
+                0,
+                vec![
+                    touch(pos, TouchPhase::Start),
+                    Event::PointerMoved(pos),
+                    pointer(pos, true),
+                ],
+            );
+            let (cleared, _, saved) = render(
+                0,
+                vec![
+                    touch(pos, TouchPhase::End),
+                    pointer(pos, false),
+                    Event::PointerGone,
+                ],
+            );
+            assert_eq!(saved, [false, false]);
+            assert_button(&cleared.shapes, pos, label, SURFACE, INFO);
+        }
+
+        render(
+            0,
+            vec![Event::PointerMoved(song_pos), pointer(song_pos, true)],
+        );
+        let (_, _, saved) = render(1, vec![pointer(song_pos, false)]);
+        assert_eq!(
+            saved,
+            [false, false],
+            "a track change must cancel the song click"
+        );
+        let (_, _, saved) = render(0, vec![]);
+        assert_eq!(saved, [false, false]);
+
+        fs::remove_dir_all(fixture)
+    }
+
+    fn assert_button(
+        shapes: &[eframe::egui::epaint::ClippedShape],
+        center: Pos2,
+        label: &str,
+        fill: Color32,
+        text_color: Color32,
+    ) {
         assert!(
-            favorite_touch(&mut pending, &touch(TouchPhase::End, album_pos), after_skip)
-                == Some(album)
+            shapes.iter().any(|shape| matches!(
+                &shape.shape, Shape::Text(text)
+                    if text.galley.text() == label && text.galley.job.sections[0].format.color == text_color
+            )),
+            "expected {label:?} with text color {text_color:?}"
+        );
+        assert!(
+            shapes.iter().any(|shape| matches!(
+                &shape.shape, Shape::Rect(rect) if rect.rect.contains(center) && rect.fill == fill
+            )),
+            "expected {label:?} with fill {fill:?}"
         );
     }
 }

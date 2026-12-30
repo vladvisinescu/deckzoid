@@ -2,6 +2,7 @@ mod app;
 mod artwork;
 mod favorites;
 mod library;
+mod phone_remote;
 mod player;
 mod quick_access;
 

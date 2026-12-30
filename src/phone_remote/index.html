@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#101113">
+    <title>Deckzoid Phone Remote</title>
+    <link rel="stylesheet" href="/remote.css">
+    <script defer src="/remote.js"></script>
+</head>
+<body>
+    <main>
+        <header>
+            <img src="/wordmark.png" alt="Deckzoid">
+            <span>PHONE REMOTE</span>
+        </header>
+
+        <section class="player" aria-label="Playback">
+            <p id="status" role="status">Connecting…</p>
+            <p id="current-track" class="visually-hidden" aria-live="polite"></p>
+            <p id="empty-title" class="empty-title">No track playing</p>
+            <div class="wheel" id="wheel" aria-hidden="true" hidden>
+                <div class="wheel-center"></div>
+                <div id="wheel-tracks"></div>
+            </div>
+
+            <div class="timeline" id="timeline" hidden>
+                <progress id="progress" value="0" max="1" aria-label="Track progress"></progress>
+                <div class="times"><span id="elapsed">0:00</span><span id="duration"></span></div>
+            </div>
+
+            <div class="transport">
+                <button id="previous" type="button" aria-label="Previous track" disabled>
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h2v14H5zm3 7 11 7V5z"/></svg>
+                </button>
+                <button id="toggle" class="primary" type="button" aria-label="Play" disabled>
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path id="toggle-icon" d="m8 5 12 7-12 7z"/></svg>
+                </button>
+                <button id="next" type="button" aria-label="Next track" disabled>
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 5h2v14h-2zM5 5v14l11-7z"/></svg>
+                </button>
+            </div>
+
+            <div class="volume">
+                <label for="volume">Volume</label>
+                <output id="volume-value" for="volume">—</output>
+                <input id="volume" name="volume" type="range" min="0" max="100" disabled>
+            </div>
+
+            <footer class="album-details" id="album-details" hidden>
+                <h1 id="album-title"></h1>
+                <p id="artist"></p>
+            </footer>
+        </section>
+    </main>
+</body>
+</html>

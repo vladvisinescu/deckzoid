@@ -64,6 +64,15 @@ impl Favorites {
             .as_deref()
             .ok_or_else(|| io::Error::other("no user data directory"))
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(file: PathBuf) -> Self {
+        Self {
+            file: Some(file),
+            entries: BTreeSet::new(),
+            notice: None,
+        }
+    }
 }
 
 pub(crate) fn song_key(path: &Path) -> String {

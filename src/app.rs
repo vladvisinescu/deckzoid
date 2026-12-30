@@ -1,5 +1,6 @@
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
@@ -12,11 +13,16 @@ use eframe::egui::{
 use gilrs::{Button as PadButton, EventType, Gilrs};
 
 use crate::artwork::Artwork;
+use crate::favorites::Favorites;
 use crate::library::Library;
 use crate::player::{Playback, Player, QueueMode, QueuedTrack, TrackId};
 
+mod favorites_view;
 mod now_playing;
+mod phone_remote;
+use favorites_view::{FavoriteItems, FavoriteTab};
 use now_playing::NowPlaying;
+use phone_remote::RemotePanel;
 
 const ACCENT: Color32 = Color32::from_rgb(255, 188, 121);
 const BACKGROUND: Color32 = Color32::from_rgb(16, 17, 19);
@@ -40,14 +46,17 @@ pub(crate) struct Deckzoid {
     sidebar_items: Vec<(SidebarItem, Rect)>,
     scroll_to_sidebar_focus: bool,
     artwork: Artwork,
+    favorites: Favorites,
+    favorite_items: FavoriteItems,
     now_playing: NowPlaying,
+    phone_remote: RemotePanel,
     gamepads: Option<Gilrs>,
     player: Player,
 }
 
 enum Load {
     Scanning(Receiver<io::Result<Library>>),
-    Ready(Library),
+    Ready(Arc<Library>),
     Problem(String),
 }
 
@@ -67,6 +76,7 @@ enum Input {
     PlayArtist,
     Shuffle,
     SidebarFocus,
+    PhoneRemote,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,13 +107,24 @@ enum Screen {
         focus: usize,
     },
     NowPlaying,
+    Favorites {
+        tab: FavoriteTab,
+        focus: usize,
+    },
 }
 
 impl Screen {
     fn next_view(self) -> (Self, &'static str) {
         match self {
             Self::Artists { .. } => (Self::NowPlaying, "Now Playing"),
-            Self::NowPlaying => (Self::Artists { focus: 0 }, "Artists"),
+            Self::NowPlaying => (
+                Self::Favorites {
+                    tab: FavoriteTab::Albums,
+                    focus: 0,
+                },
+                "Favourites",
+            ),
+            Self::Favorites { .. } => (Self::Artists { focus: 0 }, "Artists"),
             Self::ArtistAlbums { .. } | Self::Tracks { .. } | Self::Queue { .. } => {
                 unreachable!("only root screens cycle")
             }
@@ -115,7 +136,7 @@ impl Screen {
             Self::ArtistAlbums { artist, .. }
             | Self::Tracks { artist, .. }
             | Self::Artists { focus: artist } => Some(artist),
-            Self::Queue { .. } | Self::NowPlaying => None,
+            Self::Queue { .. } | Self::NowPlaying | Self::Favorites { .. } => None,
         }
     }
 
@@ -124,6 +145,7 @@ impl Screen {
             Self::ArtistAlbums { focus, .. }
             | Self::Artists { focus }
             | Self::Tracks { focus, .. }
+            | Self::Favorites { focus, .. }
             | Self::Queue { focus } => Some(focus),
             Self::NowPlaying => None,
         }
@@ -195,7 +217,10 @@ impl Deckzoid {
             sidebar_items: Vec::new(),
             scroll_to_sidebar_focus: false,
             artwork: Artwork::new(context.clone()),
+            favorites: Favorites::open(),
+            favorite_items: FavoriteItems::default(),
             now_playing: NowPlaying::new(),
+            phone_remote: RemotePanel::default(),
             gamepads: Gilrs::new().ok(),
             player,
         }
@@ -230,6 +255,14 @@ impl Deckzoid {
     }
 
     fn input(&mut self, input: Input, columns: usize, playback: &Playback) {
+        if matches!(input, Input::PhoneRemote) {
+            self.phone_remote.toggle(&self.player);
+            return;
+        }
+        if self.phone_remote.open {
+            self.phone_remote.input(input, &self.player);
+            return;
+        }
         let screen = self.screen();
         match input {
             Input::Pause => {
@@ -255,6 +288,11 @@ impl Deckzoid {
             Input::Browse => {
                 self.sidebar_focus = None;
                 let (root, _) = self.screens[0].next_view();
+                if matches!(root, Screen::Favorites { .. })
+                    && let Load::Ready(library) = &self.library
+                {
+                    self.favorite_items = FavoriteItems::from_library(library, &self.favorites);
+                }
                 self.screens = vec![root];
                 self.scroll_to_focus = true;
             }
@@ -265,6 +303,14 @@ impl Deckzoid {
             }
             Input::SidebarFocus => self.toggle_sidebar_focus(),
             action if self.sidebar_focus.is_some() => self.input_sidebar(action, playback),
+            Input::Left | Input::Right if matches!(screen, Screen::Favorites { .. }) => {
+                let tab = if matches!(input, Input::Left) {
+                    FavoriteTab::Albums
+                } else {
+                    FavoriteTab::Songs
+                };
+                self.select_favorite_tab(tab);
+            }
             action => {
                 let Load::Ready(library) = &self.library else {
                     return;
@@ -276,6 +322,7 @@ impl Deckzoid {
                     Screen::Artists { .. } => (library.artists.len(), 1),
                     Screen::Tracks { album, .. } => (library.albums[album].tracks.len(), 1),
                     Screen::Queue { .. } => (playback.queue.len(), 1),
+                    Screen::Favorites { tab, .. } => (self.favorite_items.count(tab), 1),
                     Screen::NowPlaying => return,
                 };
                 if count == 0 {
@@ -292,6 +339,20 @@ impl Deckzoid {
                     self.scroll_to_focus = true;
                 }
             }
+        }
+    }
+
+    fn select_favorite_tab(&mut self, tab: FavoriteTab) {
+        if let Some(Screen::Favorites {
+            tab: current,
+            focus,
+        }) = self.screens.last_mut()
+            && *current != tab
+        {
+            *current = tab;
+            *focus = 0;
+            self.scroll_to_focus = true;
+            self.sidebar_focus = None;
         }
     }
 
@@ -319,25 +380,45 @@ impl Deckzoid {
             }),
             Screen::Tracks { .. } => self.play_focused_track(),
             Screen::Queue { .. } => self.player.jump(index),
+            Screen::Favorites {
+                tab: FavoriteTab::Songs,
+                ..
+            } => self.play_focused_track(),
+            Screen::Favorites {
+                tab: FavoriteTab::Albums,
+                ..
+            } => {
+                if let Some(&album) = self.favorite_items.albums.get(index)
+                    && let Some(artist) = artist_for_album(library, album)
+                {
+                    self.push(Screen::Tracks { album, artist, focus: 0 });
+                }
+            }
             Screen::NowPlaying => {}
         }
     }
 
     fn play_focused_track(&self) {
-        if let Screen::Tracks {
-            album,
-            artist,
-            focus,
-        } = self.screen()
-        {
-            self.play_artist(
+        match self.screen() {
+            Screen::Tracks {
+                album,
                 artist,
-                Some(TrackId {
-                    album,
-                    track: focus,
-                }),
-                false,
-            );
+                focus,
+            } => {
+                self.play_artist(artist, Some(TrackId { album, track: focus }), false);
+            }
+            Screen::Favorites {
+                tab: FavoriteTab::Songs,
+                focus,
+            } => {
+                if let Load::Ready(library) = &self.library
+                    && let Some(&track) = self.favorite_items.songs.get(focus)
+                    && let Some(artist) = artist_for_album(library, track.album)
+                {
+                    self.play_artist(artist, Some(track), false);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -466,7 +547,12 @@ impl Deckzoid {
     ) {
         if let Load::Scanning(receiver) = &self.library {
             match receiver.try_recv() {
-                Ok(Ok(library)) => self.library = Load::Ready(library),
+                Ok(Ok(library)) => {
+                    let library = Arc::new(library);
+                    self.favorite_items = FavoriteItems::from_library(&library, &self.favorites);
+                    self.phone_remote.set_library(Arc::clone(&library));
+                    self.library = Load::Ready(library);
+                }
                 Ok(Err(error)) => self.library = Load::Problem(error.to_string()),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.library = Load::Problem("The scanner stopped before finishing.".into());
@@ -501,6 +587,7 @@ impl Deckzoid {
                         PadButton::LeftTrigger2 => Some(Input::SidebarFocus),
                         PadButton::LeftTrigger => Some(Input::Previous),
                         PadButton::RightTrigger => Some(Input::Next),
+                        PadButton::RightThumb => Some(Input::PhoneRemote),
                         _ => None,
                     }),
                     _ => None,
@@ -526,6 +613,7 @@ impl Deckzoid {
                     (Key::C, Input::SidebarFocus),
                     (Key::Q, Input::Previous),
                     (Key::E, Input::Next),
+                    (Key::M, Input::PhoneRemote),
                 ] {
                     if state.consume_key(egui::Modifiers::NONE, key) {
                         actions.push(action);
@@ -557,7 +645,7 @@ impl Deckzoid {
             };
             return;
         };
-        if library.albums.is_empty() {
+        if library.albums.is_empty() && !matches!(self.screen(), Screen::Favorites { .. }) {
             ui.label("No supported tracks in this folder. Mount your music card or launch with --music DIRECTORY.");
             return;
         }
@@ -647,8 +735,22 @@ impl Deckzoid {
                     let album = track.id.album;
                     self.artwork.cover(album, &library.albums[album])
                 });
-                self.now_playing.render(ui, library, playing, cover);
+                self.now_playing
+                    .render(ui, library, playing, cover, &mut self.favorites);
                 None
+            }
+            Screen::Favorites { tab, focus } => {
+                ui.heading(sans("Favourites"));
+                let selected_tab = favorites_view::render_tabs(ui, tab);
+                if selected_tab != tab {
+                    self.select_favorite_tab(selected_tab);
+                    return;
+                }
+                if let Some(notice) = self.favorites.notice() {
+                    ui.label(mono(notice).color(ACCENT));
+                }
+                self.favorite_items
+                    .render_items(ui, library, &mut self.artwork, tab, focus, scroll)
             }
             Screen::Queue { focus } => {
                 ui.heading(sans("Queue"));
@@ -1089,6 +1191,14 @@ impl eframe::App for Deckzoid {
                         {
                             self.back();
                         }
+                        let remote = if self.phone_remote.active() {
+                            "Remote on"
+                        } else {
+                            "Phone remote"
+                        };
+                        if ui.add(hinted_button("R3", remote)).clicked() {
+                            self.phone_remote.toggle(&self.player);
+                        }
                     });
                 });
             });
@@ -1134,6 +1244,20 @@ impl eframe::App for Deckzoid {
                     self.render_now_playing_controls(ui, &playback);
                     return;
                 }
+                if let Screen::Favorites { tab, .. } = self.screen()
+                    && self.sidebar_focus.is_none()
+                {
+                    let mut hints = String::from("[Left/Right] Tabs");
+                    if self.favorite_items.count(tab) > 0 {
+                        hints.push_str("    [Up/Down] Browse    [A] ");
+                        hints.push_str(match tab {
+                            FavoriteTab::Albums => "Open album",
+                            FavoriteTab::Songs => "Play song",
+                        });
+                    }
+                    ui.label(pixel(hints).color(INFO));
+                    return;
+                }
                 let action = if self.sidebar_focus.is_some() {
                     "Select"
                 } else {
@@ -1141,6 +1265,9 @@ impl eframe::App for Deckzoid {
                         Screen::Tracks { .. } | Screen::Queue { .. } => "Play track",
                         Screen::Artists { .. } => "Open artist",
                         Screen::ArtistAlbums { .. } => "Open album",
+                        Screen::Favorites { .. } => {
+                            unreachable!("Favourites displays its own controls")
+                        }
                         Screen::NowPlaying => unreachable!("Now Playing has transport controls"),
                     }
                 };
@@ -1155,7 +1282,16 @@ impl eframe::App for Deckzoid {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BACKGROUND).inner_margin(PANEL_MARGIN))
             .show(context, |ui| self.render_library(ui, columns, &playback));
+
+        self.phone_remote.show(context, &self.player);
     }
+}
+
+fn artist_for_album(library: &Library, album: usize) -> Option<usize> {
+    library
+        .artists
+        .iter()
+        .position(|artist| artist.albums.contains(&album))
 }
 
 enum ChoiceLayout {
